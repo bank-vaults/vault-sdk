@@ -45,6 +45,8 @@ type Config struct {
 	TransitBatchSize     int
 	IgnoreMissingSecrets bool
 	DaemonMode           bool
+	// UntrustedReferences must be set when references are written by a party that must not gain the privileges of this process.
+	UntrustedReferences bool
 }
 
 type SecretInjector struct {
@@ -232,6 +234,10 @@ func (i *SecretInjector) InjectSecretsFromVaultWithContext(ctx context.Context, 
 		// handle special case for vault:login env value
 		// namely pass through the VAULT_TOKEN received from the Vault login procedure
 		if name == "VAULT_TOKEN" && valuePath == "login" {
+			if i.config.UntrustedReferences {
+				return errors.New("vault:login is not available to untrusted references")
+			}
+
 			value = i.client.RawClient().Token()
 			inject(name, value)
 
@@ -320,7 +326,12 @@ func (i *SecretInjector) InjectSecretsFromVaultWithContext(ctx context.Context, 
 		templater := templater.NewTemplater(templater.DefaultLeftDelimiter, templater.DefaultRightDelimiter)
 
 		if templater.IsGoTemplate(key) {
-			value, err := templater.Template(key, data)
+			render := templater.Template
+			if i.config.UntrustedReferences {
+				render = templater.HermeticTemplate
+			}
+
+			value, err := render(key, data)
 			if err != nil {
 				return errors.Wrapf(err, "failed to interpolate template key with vault data: %s", key)
 			}
@@ -426,6 +437,10 @@ func (i *SecretInjector) readVaultPath(ctx context.Context, path, versionOrData 
 		return nil, nil
 	}
 
+	if i.config.UntrustedReferences && containsToken(secret.Data, i.client.RawClient().Token()) {
+		return nil, errors.Errorf("path exposes the client token to untrusted references: %s", path)
+	}
+
 	for _, warning := range secret.Warnings {
 		i.logger.Warn(warning, slog.String("path", path))
 	}
@@ -467,6 +482,27 @@ func (i *SecretInjector) readVaultPath(ctx context.Context, path, versionOrData 
 	}
 
 	return secretData, nil
+}
+
+func containsToken(value interface{}, token string) bool {
+	switch v := value.(type) {
+	case string:
+		return token != "" && strings.Contains(v, token)
+	case map[string]interface{}:
+		for _, item := range v {
+			if containsToken(item, token) {
+				return true
+			}
+		}
+	case []interface{}:
+		for _, item := range v {
+			if containsToken(item, token) {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 func IsValidPrefix(value string) bool {

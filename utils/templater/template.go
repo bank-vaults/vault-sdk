@@ -77,11 +77,21 @@ func (t Templater) EnvTemplate(templateText string) (*bytes.Buffer, error) {
 
 // Template interpolates a data structure in a template
 func (t Templater) Template(templateText string, data interface{}) (*bytes.Buffer, error) {
-	configTemplate, err := template.New(templateName).
-		Funcs(sprig.TxtFuncMap()).
-		Funcs(customFuncs()).
-		Delims(t.leftDelimiter, t.rightDelimiter).
-		Parse(templateText)
+	return t.render(templateText, data, sprig.TxtFuncMap(), customFuncs())
+}
+
+// HermeticTemplate interpolates a data structure in an untrusted template: no function reaches the environment, filesystem, network or a cloud API.
+func (t Templater) HermeticTemplate(templateText string, data interface{}) (*bytes.Buffer, error) {
+	return t.render(templateText, data, sprig.HermeticTxtFuncMap())
+}
+
+func (t Templater) render(templateText string, data interface{}, funcMaps ...template.FuncMap) (*bytes.Buffer, error) {
+	configTemplate := template.New(templateName).Delims(t.leftDelimiter, t.rightDelimiter)
+	for _, funcMap := range funcMaps {
+		configTemplate.Funcs(funcMap)
+	}
+
+	configTemplate, err := configTemplate.Parse(templateText)
 	if err != nil {
 		return nil, errors.WrapIf(err, "error parsing template")
 	}
