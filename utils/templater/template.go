@@ -50,6 +50,7 @@ const templateName = "config"
 type Templater struct {
 	leftDelimiter  string
 	rightDelimiter string
+	budget         *Budget
 }
 
 // NewTemplater initializes a new templater object
@@ -77,28 +78,29 @@ func (t Templater) EnvTemplate(templateText string) (*bytes.Buffer, error) {
 
 // Template interpolates a data structure in a template
 func (t Templater) Template(templateText string, data interface{}) (*bytes.Buffer, error) {
-	return t.render(templateText, data, sprig.TxtFuncMap(), customFuncs())
+	configTemplate, err := t.parse(templateText, sprig.TxtFuncMap(), customFuncs())
+	if err != nil {
+		return nil, err
+	}
+
+	return execute(configTemplate, data)
 }
 
-// HermeticTemplate interpolates a data structure in an untrusted template: no function reaches the environment, filesystem, network or a cloud API.
-func (t Templater) HermeticTemplate(templateText string, data interface{}) (*bytes.Buffer, error) {
-	return t.render(templateText, data, sprig.HermeticTxtFuncMap())
-}
-
-func (t Templater) render(templateText string, data interface{}, funcMaps ...template.FuncMap) (*bytes.Buffer, error) {
+func (t Templater) parse(templateText string, funcMaps ...template.FuncMap) (*template.Template, error) {
 	configTemplate := template.New(templateName).Delims(t.leftDelimiter, t.rightDelimiter)
 	for _, funcMap := range funcMaps {
 		configTemplate.Funcs(funcMap)
 	}
 
 	configTemplate, err := configTemplate.Parse(templateText)
-	if err != nil {
-		return nil, errors.WrapIf(err, "error parsing template")
-	}
 
+	return configTemplate, errors.WrapIf(err, "error parsing template")
+}
+
+func execute(configTemplate *template.Template, data interface{}) (*bytes.Buffer, error) {
 	buffer := bytes.NewBuffer(nil)
 
-	err = configTemplate.ExecuteTemplate(buffer, templateName, data)
+	err := configTemplate.ExecuteTemplate(buffer, templateName, data)
 	if err != nil {
 		return nil, errors.WrapIf(err, "error executing template")
 	}

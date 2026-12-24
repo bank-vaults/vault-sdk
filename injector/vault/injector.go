@@ -46,6 +46,7 @@ type Config struct {
 	IgnoreMissingSecrets bool
 	DaemonMode           bool
 	// UntrustedReferences must be set when references are written by a party that must not gain the privileges of this process.
+	// It also limits the time and memory of all references together, so every untrusted object needs its own injector.
 	UntrustedReferences bool
 }
 
@@ -57,9 +58,15 @@ type SecretInjector struct {
 	logger       *slog.Logger
 	transitCache map[string][]byte
 	secretCache  map[string]map[string]interface{}
+	budget       *templater.Budget
 }
 
 func NewSecretInjector(config Config, client *vault.Client, renewer SecretRenewer, logger *slog.Logger) SecretInjector {
+	var budget *templater.Budget
+	if config.UntrustedReferences {
+		budget = templater.NewBudget()
+	}
+
 	return SecretInjector{
 		config:       config,
 		client:       client,
@@ -67,6 +74,7 @@ func NewSecretInjector(config Config, client *vault.Client, renewer SecretRenewe
 		logger:       logger,
 		transitCache: map[string][]byte{},
 		secretCache:  map[string]map[string]interface{}{},
+		budget:       budget,
 	}
 }
 
@@ -207,6 +215,9 @@ func (i *SecretInjector) InjectSecretsFromVaultWithContext(ctx context.Context, 
 					return err
 				}
 				for _, v := range mapData {
+					if err := i.budget.SpendReplace(value, vaultSecretReference[0], v); err != nil {
+						return errors.Wrapf(err, "failed to replace inline reference: %s", vaultSecretReference[0])
+					}
 					value = strings.ReplaceAll(value, vaultSecretReference[0], v)
 				}
 			}
@@ -328,7 +339,7 @@ func (i *SecretInjector) InjectSecretsFromVaultWithContext(ctx context.Context, 
 		if templater.IsGoTemplate(key) {
 			render := templater.Template
 			if i.config.UntrustedReferences {
-				render = templater.HermeticTemplate
+				render = templater.WithBudget(i.budget).HermeticTemplate
 			}
 
 			value, err := render(key, data)
@@ -341,6 +352,9 @@ func (i *SecretInjector) InjectSecretsFromVaultWithContext(ctx context.Context, 
 				value, err := cast.ToStringE(value)
 				if err != nil {
 					return errors.Wrap(err, "value can't be cast to a string")
+				}
+				if err := i.budget.SpendValue(value); err != nil {
+					return errors.Wrapf(err, "failed to inject key '%s' under path: %s", key, valuePath)
 				}
 				inject(name, value)
 			} else {
@@ -439,6 +453,9 @@ func (i *SecretInjector) readVaultPath(ctx context.Context, path, versionOrData 
 
 	if i.config.UntrustedReferences && containsToken(secret.Data, i.client.RawClient().Token()) {
 		return nil, errors.Errorf("path exposes the client token to untrusted references: %s", path)
+	}
+	if err := i.budget.SpendValue(secret.Data); err != nil {
+		return nil, errors.Wrapf(err, "failed to read path: %s", path)
 	}
 
 	for _, warning := range secret.Warnings {

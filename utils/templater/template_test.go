@@ -46,9 +46,9 @@ func TestHermeticTemplate(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects functions that reach outside the data", func(t *testing.T) {
+	t.Run("rejects functions that reach outside the data or generate keys", func(t *testing.T) {
 		// The call sits in a dead branch: a known function parses and is never run, an unknown one fails to parse.
-		for _, function := range []string{"file", "blob", "awskms", "gcpkms", "env", "expandenv", "getHostByName"} {
+		for _, function := range []string{"file", "blob", "awskms", "gcpkms", "env", "expandenv", "getHostByName", "genPrivateKey", "genCA"} {
 			t.Run(function, func(t *testing.T) {
 				_, err := templater.HermeticTemplate(`${if false}${`+function+` "x"}${end}`, data)
 				require.ErrorContains(t, err, `function "`+function+`" not defined`)

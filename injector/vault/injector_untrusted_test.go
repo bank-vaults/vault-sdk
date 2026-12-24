@@ -18,10 +18,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	vaultapi "github.com/hashicorp/vault/api"
@@ -46,6 +50,8 @@ func newFakeVaultClient(t *testing.T) *vault.Client {
 		switch r.URL.Path {
 		case "/v1/secret/data/account":
 			_, _ = io.WriteString(w, `{"data":{"data":{"password":"secret"},"metadata":{}}}`)
+		case "/v1/secret/data/large":
+			_, _ = fmt.Fprintf(w, `{"data":{"data":{"value":%q},"metadata":{}}}`, strings.Repeat("x", 1<<20))
 		case "/v1/auth/token/lookup-self":
 			_, _ = fmt.Fprintf(w, `{"data":{"accessor":"accessor","id":%q,"policies":["default"]}}`, r.Header.Get("X-Vault-Token"))
 		case "/v1/secret/data/nested":
@@ -155,5 +161,43 @@ func TestSecretInjector_UntrustedReferences(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Equal(t, map[string]string{"KEY": localFileContent, "VAULT_TOKEN": fakeClientToken, "LOOKUP": fakeClientToken}, results)
+	})
+}
+
+func TestSecretInjector_LimitsUntrustedReferences(t *testing.T) {
+	client := newFakeVaultClient(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	many := func(count int, reference string) map[string]string {
+		references := make(map[string]string, count)
+		for i := range count {
+			references[fmt.Sprintf("KEY_%d", i)] = strings.ReplaceAll(reference, "INDEX", strconv.Itoa(i))
+		}
+
+		return references
+	}
+
+	tests := map[string]map[string]string{
+		"templates together":            many(100, `vault:secret/data/account#${repeat 1000000 "x"}`),
+		"same inline reference":         {"KEY": strings.Repeat("${vault:secret/data/large#value}", 100)},
+		"same large value in many keys": many(100, "vault:secret/data/large#value"),
+		"many versions of large values": many(100, "vault:secret/data/large#${\"x\"}#INDEX"),
+		"many inline references":        {"KEY": strings.Repeat("x", 1<<20) + strings.Join(slices.Collect(maps.Values(many(2000, `${vault:secret/data/account#${"INDEX"}}`))), "")},
+	}
+	for name, references := range tests {
+		t.Run(name, func(t *testing.T) {
+			injector := NewSecretInjector(Config{UntrustedReferences: true, IgnoreMissingSecrets: true}, client, nil, logger)
+
+			_, err := injector.GetDataFromVault(references)
+			require.ErrorContains(t, err, "untrusted references need too much time or memory")
+		})
+	}
+
+	t.Run("trusted references have no limit", func(t *testing.T) {
+		injector := NewSecretInjector(Config{}, client, nil, logger)
+
+		data, err := injector.GetDataFromVault(map[string]string{"KEY": strings.Repeat("${vault:secret/data/large#value}", 40)})
+		require.NoError(t, err)
+		assert.Len(t, data["KEY"], 40<<20)
 	})
 }
